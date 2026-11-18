@@ -1,6 +1,7 @@
 """Zone text parsing, whole-version validation, immutable snapshots, and
 single-version resolution for the svc.test. authoritative zone."""
 
+import hashlib
 import ipaddress
 import re
 import threading
@@ -172,16 +173,102 @@ def flatten_records(records):
     return rows
 
 
+def records_from_rows(rows):
+    """Validate a full version expressed as stored rows.
+
+    Used for versions transferred from a peer node: every row is normalized
+    and the same cross-record rules as a local publish are enforced. A
+    truncated, corrupt, or internally inconsistent transfer raises ZoneError,
+    so it can never be applied. Returns the parsed records dict.
+    """
+    records = {}
+    errors = []
+    seen = set()
+    for i, row in enumerate(rows, 1):
+        try:
+            name_s, rtype_s, value_s, ttl_s = row
+        except (TypeError, ValueError):
+            errors.append(f"row {i}: expected [name, type, value, ttl]")
+            continue
+        rtype = str(rtype_s).upper()
+        if rtype not in ("A", "CNAME"):
+            errors.append(f"row {i}: unsupported record type '{rtype_s}' (A/CNAME only)")
+            continue
+        try:
+            ttl = int(ttl_s)
+            if not (0 < ttl <= MAX_TTL):
+                raise ValueError
+        except (TypeError, ValueError):
+            errors.append(f"row {i}: bad ttl '{ttl_s}'")
+            continue
+        try:
+            name = fqdn(str(name_s))
+        except ValueError as exc:
+            errors.append(f"row {i}: {exc}")
+            continue
+        key = (name, rtype, str(value_s))
+        if key in seen:
+            errors.append(f"row {i}: duplicate record {name} {rtype} {value_s}")
+            continue
+        seen.add(key)
+
+        rec = records.setdefault(name, {"A": [], "CNAME": None, "ttl": ttl})
+        if rtype == "A":
+            try:
+                ip = str(ipaddress.IPv4Address(str(value_s)))
+            except ValueError:
+                errors.append(f"row {i}: invalid IPv4 address '{value_s}'")
+                continue
+            rec["A"].append(ip)
+        else:
+            try:
+                target = fqdn(str(value_s))
+            except ValueError:
+                errors.append(
+                    f"row {i}: CNAME target '{value_s}' is not a name inside {ZONE}"
+                )
+                continue
+            if rec["CNAME"] is not None:
+                errors.append(f"row {i}: duplicate CNAME for {name}")
+                continue
+            rec["CNAME"] = target
+
+    errors.extend(validate_records(records))
+    if errors:
+        raise ZoneError(errors)
+    return records
+
+
+def rows_digest(rows):
+    """Deterministic SHA-256 over a full version's rows.
+
+    Lets a standby verify it received exactly the bytes the primary intended
+    (nothing truncated, duplicated, or substituted) before applying them."""
+    h = hashlib.sha256()
+    canonical = sorted(
+        (str(n), str(t), str(v), int(ttl)) for n, t, v, ttl in rows
+    )
+    for name, rtype, value, ttl in canonical:
+        h.update(f"{name}\t{rtype}\t{value}\t{ttl}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
 class Snapshot:
     """Immutable view of one published version. A query resolves its whole
     alias chain against the single Snapshot instance captured at query start,
-    so the chain and the final A address always come from the same version."""
+    so the chain and the final A address always come from the same version.
 
-    __slots__ = ("version_id", "created_at", "records")
+    source_id/source_version identify the version on the node that created
+    it, so a standby can tell which upstream version it is serving."""
 
-    def __init__(self, version_id, created_at, records):
+    __slots__ = ("version_id", "created_at", "records", "source_id", "source_version")
+
+    def __init__(self, version_id, created_at, records, source_id=None,
+                 source_version=None):
         self.version_id = version_id
         self.created_at = created_at
+        self.source_id = source_id
+        self.source_version = source_version if source_version is not None else version_id
         # freeze: A lists become tuples, structure is never mutated afterwards
         self.records = {
             name: {"A": tuple(rec["A"]), "CNAME": rec["CNAME"], "ttl": rec["ttl"]}
@@ -199,7 +286,8 @@ class Snapshot:
         return "\n".join(lines)
 
 
-def snapshot_from_rows(version_id, created_at, rows):
+def snapshot_from_rows(version_id, created_at, rows, source_id=None,
+                       source_version=None):
     """Rebuild a Snapshot from stored rows (name, rtype, value, ttl)."""
     records = {}
     for name, rtype, value, ttl in rows:
@@ -208,7 +296,7 @@ def snapshot_from_rows(version_id, created_at, rows):
             rec["A"].append(value)
         else:
             rec["CNAME"] = value
-    return Snapshot(version_id, created_at, records)
+    return Snapshot(version_id, created_at, records, source_id, source_version)
 
 
 class SnapshotHolder:

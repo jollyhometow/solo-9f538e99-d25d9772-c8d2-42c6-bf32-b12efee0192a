@@ -1,13 +1,32 @@
 services:
-  zonedns:
+  primary:
     build: .
     image: svc-test-zonedns:local
+    environment:
+      NODE_ROLE: primary
     ports:
-      - "8000:8000/tcp"      # operations web UI
+      - "8000:8000/tcp"      # primary operations web UI
       - "5353:5353/udp"      # authoritative UDP DNS for svc.test.
     volumes:
       - zone-data:/data      # SQLite zone store survives restarts
     restart: unless-stopped
 
+  standby:
+    build: .
+    image: svc-test-zonedns:local
+    environment:
+      NODE_ROLE: standby
+      PRIMARY_URL: http://primary:8000   # read-only sync source
+      SYNC_TIMEOUT: "10"
+    ports:
+      - "8001:8000/tcp"      # standby (read-only) web UI
+      - "5354:5353/udp"      # standby authoritative UDP DNS for svc.test.
+    volumes:
+      - zone-standby-data:/data   # its own store: synced versions survive restart
+    depends_on:
+      - primary
+    restart: unless-stopped
+
 volumes:
   zone-data:
+  zone-standby-data:

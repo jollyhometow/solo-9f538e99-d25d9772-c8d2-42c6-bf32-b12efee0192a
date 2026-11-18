@@ -1,6 +1,7 @@
 FROM python:3.12-slim
 
 ENV PYTHONUNBUFFERED=1 \
+    NODE_ROLE=primary \
     ZONE_DB=/data/zone.db \
     DNS_BIND=0.0.0.0 \
     DNS_PORT=5353 \
